@@ -1,0 +1,198 @@
+<!DOCTYPE html>
+<html lang="vi">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Giáng Sinh An Lành</title>
+    <style>
+        body { margin: 0; overflow: hidden; background-color: #000000; font-family: 'Times New Roman', serif; }
+        #canvas-container { width: 100vw; height: 100vh; position: absolute; top: 0; left: 0; z-index: 1; }
+        #ui-layer { position: absolute; top: 0; left: 0; width: 100%; height: 100%; z-index: 10; pointer-events: none; display: flex; flex-direction: column; align-items: center; padding-top: 40px; }
+        #loader { position: absolute; top: 0; left: 0; width: 100%; height: 100%; background: #000; z-index: 100; display: flex; flex-direction: column; align-items: center; justify-content: center; transition: opacity 0.5s ease-out; }
+        .spinner { width: 40px; height: 40px; border: 1px solid rgba(212, 175, 55, 0.2); border-top: 1px solid #d4af37; border-radius: 50%; animation: spin 1s linear infinite; }
+        @keyframes spin { 0% { transform: rotate(0deg); } 100% { transform: rotate(360deg); } }
+        .loader-text { color: #d4af37; margin-top: 20px; font-family: monospace; }
+        h1 { color: #fceea7; font-size: 56px; margin: 0; text-shadow: 0 0 50px rgba(252, 238, 167, 0.6); font-family: 'Cinzel', serif; text-align: center; }
+        #webcam-wrapper { position: absolute; bottom: 30px; left: 30px; width: 200px; height: 150px; border: 1px solid #d4af37; border-radius: 4px; overflow: hidden; z-index: 50; background: #000; }
+        #webcam { width: 100%; height: 100%; object-fit: cover; transform: scaleX(-1); }
+        #debug-info { position: absolute; bottom: 5px; left: 5px; color: #d4af37; font-size: 10px; font-family: monospace; background: rgba(0,0,0,0.5); }
+        #music-hint { position: absolute; bottom: 10px; width: 100%; text-align: center; color: #d4af37; font-size: 14px; z-index: 60; animation: blink 3s infinite; }
+        @keyframes blink { 0%,100%{opacity:0.4} 50%{opacity:1}}
+    </style>
+    <style>@import url('https://fonts.googleapis.com/css2?family=Cinzel:wght@400;700&display=swap');</style>
+    <script type="importmap">
+        { "imports": { "three": "https://cdn.jsdelivr.net/npm/three@0.160.0/build/three.module.js", "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.160.0/examples/jsm/", "@mediapipe/tasks-vision": "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.3/+esm" } }
+    </script>
+</head>
+<body>
+    <audio id="bgMusic" loop><source src="music.mp3" type="audio/mpeg"></audio>
+    <div id="loader"><div class="spinner"></div><div class="loader-text">Đang tải... (Tự mở sau 3s)</div></div>
+    <div id="canvas-container"></div>
+    <div id="ui-layer"><h1>Merry Christmas</h1></div>
+    <div id="music-hint">Đang đợi Camera...</div>
+    <div id="webcam-wrapper"><video id="webcam" autoplay playsinline></video><div id="debug-info">System Init...</div></div>
+
+    <script type="module">
+        import * as THREE from 'three';
+        import { EffectComposer } from 'three/addons/postprocessing/EffectComposer.js';
+        import { RenderPass } from 'three/addons/postprocessing/RenderPass.js';
+        import { UnrealBloomPass } from 'three/addons/postprocessing/UnrealBloomPass.js';
+        import { RoomEnvironment } from 'three/addons/environments/RoomEnvironment.js'; 
+        import { FilesetResolver, HandLandmarker } from '@mediapipe/tasks-vision';
+
+        const CONFIG = { colors: { bg: 0x000000, gold: 0xffd966, green: 0x03180a, red: 0x990000 }, tree: { height: 24, radius: 8 }, cameraZ: 50 };
+        const STATE = { mode: 'TREE', hand: { detected: false, x: 0, y: 0 }, rot: { x: 0, y: 0 }, focusTarget: null };
+        let scene, camera, renderer, composer, mainGroup, particleSystem = [], photoMeshGroup = new THREE.Group();
+        let handLandmarker, video, caneTexture, clock = new THREE.Clock();
+        const debugInfo = document.getElementById('debug-info');
+
+        async function init() {
+            setTimeout(() => { const l = document.getElementById('loader'); if(l) l.remove(); }, 3000);
+            initThree(); setupLights(); createParticles();
+            loadImagesDirectly(); // Tải ảnh trực tiếp không qua thư mục
+            setupPostProcessing(); setupEvents();
+            try { await initMediaPipe(); } catch (error) { console.error(error); debugInfo.innerText = "Lỗi Camera."; }
+            animate();
+        }
+
+        // --- HÀM TẢI ẢNH (SỬA LẠI ĐỂ TÌM NGAY BÊN NGOÀI) ---
+        function loadImagesDirectly() {
+            const loader = new THREE.TextureLoader();
+            for(let i=1; i<=16; i++) {
+                // Code cũ là ./img/${i}.jpg -> Code mới xóa chữ img/ đi
+                loader.load(`./${i}.jpg`, (t) => {
+                    t.colorSpace = THREE.SRGBColorSpace;
+                    addPhoto(t);
+                }, undefined, (err) => { console.log(`Không tìm thấy ảnh: ${i}.jpg`); });
+            }
+        }
+
+        function initThree() {
+            const container = document.getElementById('canvas-container');
+            scene = new THREE.Scene(); scene.background = new THREE.Color(0); scene.fog = new THREE.FogExp2(0, 0.01);
+            camera = new THREE.PerspectiveCamera(42, window.innerWidth/window.innerHeight, 0.1, 1000);
+            camera.position.set(0, 2, CONFIG.cameraZ);
+            renderer = new THREE.WebGLRenderer({ antialias: true, powerPreference: "high-performance" });
+            renderer.setSize(window.innerWidth, window.innerHeight);
+            renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
+            renderer.toneMapping = THREE.ReinhardToneMapping; renderer.toneMappingExposure = 2.2;
+            container.appendChild(renderer.domElement);
+            mainGroup = new THREE.Group(); scene.add(mainGroup);
+            const pmremGenerator = new THREE.PMREMGenerator(renderer);
+            scene.environment = pmremGenerator.fromScene(new RoomEnvironment(), 0.04).texture;
+            const c = document.createElement('canvas'); c.width=128; c.height=128; const ctx=c.getContext('2d');
+            ctx.fillStyle='#fff'; ctx.fillRect(0,0,128,128); ctx.fillStyle='#800'; ctx.beginPath(); 
+            for(let i=-128; i<256; i+=32){ctx.moveTo(i,0);ctx.lineTo(i+32,128);ctx.lineTo(i+16,128);ctx.lineTo(i-16,0);}
+            ctx.fill(); caneTexture = new THREE.CanvasTexture(c);
+            caneTexture.wrapS = caneTexture.wrapT = THREE.RepeatWrapping; caneTexture.repeat.set(3,3);
+        }
+        function setupLights() {
+            scene.add(new THREE.AmbientLight(0xffffff, 0.6));
+            const l1 = new THREE.PointLight(0xffaa00, 2, 20); l1.position.set(0,5,0); mainGroup.add(l1);
+            const l2 = new THREE.SpotLight(0xffcc66, 1200); l2.position.set(30,40,40); scene.add(l2);
+            scene.add(new THREE.DirectionalLight(0xffeebb, 0.8));
+        }
+        function createParticles() {
+            const matGold = new THREE.MeshStandardMaterial({color: CONFIG.colors.gold, metalness: 1, roughness: 0.1});
+            const matGreen = new THREE.MeshStandardMaterial({color: CONFIG.colors.green, metalness: 0.2, roughness: 0.8});
+            const matRed = new THREE.MeshPhysicalMaterial({color: CONFIG.colors.red, metalness: 0.3, roughness: 0.2});
+            const matCandy = new THREE.MeshStandardMaterial({map: caneTexture});
+            const geoBox = new THREE.BoxGeometry(0.55,0.55,0.55); const geoSphere = new THREE.SphereGeometry(0.5,32,32);
+            for(let i=0; i<1500; i++) {
+                let m, t='BOX'; const r=Math.random();
+                if(r<0.4) m=new THREE.Mesh(geoBox, matGreen); else if(r<0.7) { m=new THREE.Mesh(geoBox, matGold); t='GOLD'; }
+                else if(r<0.92) { m=new THREE.Mesh(geoSphere, matGold); t='SPHERE'; } else if(r<0.97) { m=new THREE.Mesh(geoSphere, matRed); t='RED'; }
+                else { m=new THREE.Mesh(geoBox, matCandy); t='CANE'; }
+                const s = 0.4 + Math.random()*0.5; m.scale.set(s,s,s); m.rotation.set(Math.random()*6,Math.random()*6,Math.random()*6);
+                mainGroup.add(m);
+                particleSystem.push({ mesh: m, type: t, posTree: getTreePos(false), posScatter: getScatterPos(false), speed: new THREE.Vector3((Math.random()-.5)*2,(Math.random()-.5)*2,(Math.random()-.5)*2), baseScale: s, isDust: false });
+            }
+            mainGroup.add(photoMeshGroup);
+        }
+        function getTreePos(isDust) {
+            const h = CONFIG.tree.height; let t=Math.pow(Math.random(), 0.8); const y = (t*h) - h/2;
+            let rMax = CONFIG.tree.radius * (1-t); if(rMax<0.5) rMax=0.5;
+            const angle = t*50*Math.PI + Math.random()*Math.PI; const r = rMax * (0.8 + Math.random()*0.4);
+            return new THREE.Vector3(Math.cos(angle)*r, y, Math.sin(angle)*r);
+        }
+        function getScatterPos(isDust) {
+            const r = isDust ? (12+Math.random()*20) : (8+Math.random()*12);
+            const theta = Math.random()*Math.PI*2; const phi = Math.acos(2*Math.random()-1);
+            return new THREE.Vector3(r*Math.sin(phi)*Math.cos(theta), r*Math.sin(phi)*Math.sin(theta), r*Math.cos(phi));
+        }
+        function addPhoto(texture) {
+            const w=1.2, h=1.2; const g = new THREE.Group();
+            const f = new THREE.Mesh(new THREE.BoxGeometry(1.4,1.4,0.05), new THREE.MeshStandardMaterial({color: CONFIG.colors.gold}));
+            const p = new THREE.Mesh(new THREE.PlaneGeometry(w,h), new THREE.MeshBasicMaterial({map: texture, side: 2}));
+            p.position.z=0.04; g.add(f); g.add(p); photoMeshGroup.add(g);
+            particleSystem.push({ mesh: g, type: 'PHOTO', posTree: new THREE.Vector3(), posScatter: getScatterPos(false), speed: new THREE.Vector3(), baseScale: 0.8, isDust: false });
+            updatePhotoLayout();
+        }
+        function updatePhotoLayout() {
+            const photos = particleSystem.filter(p=>p.type==='PHOTO'); if(!photos.length) return;
+            const h = CONFIG.tree.height*0.9, bottomY = -h/2, step = h/photos.length;
+            photos.forEach((p,i) => {
+                const y = bottomY + step*i + step/2; const normH = (y + CONFIG.tree.height/2)/CONFIG.tree.height;
+                const r = CONFIG.tree.radius*(1-normH) + 3; const a = normH*Math.PI*2*3 + Math.PI/4;
+                p.posTree.set(Math.cos(a)*r, y, Math.sin(a)*r);
+            });
+        }
+        function setupPostProcessing() {
+            composer = new EffectComposer(renderer); composer.addPass(new RenderPass(scene, camera));
+            const bloom = new UnrealBloomPass(new THREE.Vector2(window.innerWidth, window.innerHeight), 1.5, 0.4, 0.85);
+            bloom.threshold=0.7; bloom.strength=0.45; bloom.radius=0.4; composer.addPass(bloom);
+        }
+        async function initMediaPipe() {
+            video = document.getElementById('webcam');
+            const vision = await FilesetResolver.forVisionTasks("https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.3/wasm");
+            handLandmarker = await HandLandmarker.createFromOptions(vision, { baseOptions: { modelAssetPath: `https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/1/hand_landmarker.task`, delegate: "GPU" }, runningMode: "VIDEO", numHands: 1 });
+            const stream = await navigator.mediaDevices.getUserMedia({ video: { width: 640, height: 480 } });
+            video.srcObject = stream;
+            video.addEventListener("loadeddata", () => {
+                predictWebcam(); debugInfo.innerText = "Camera OK";
+                const music = document.getElementById('bgMusic');
+                music.play().then(() => { document.getElementById('music-hint').innerText = "Nhạc đang phát ♫"; setTimeout(()=>document.getElementById('music-hint').style.display='none', 3000); }).catch(() => { document.getElementById('music-hint').innerText = "Chạm màn hình để bật nhạc!"; });
+            });
+        }
+        async function predictWebcam() {
+            if(video.currentTime !== lastVideoTime && handLandmarker) {
+                lastVideoTime = video.currentTime;
+                const res = handLandmarker.detectForVideo(video, performance.now());
+                if(res.landmarks[0]) {
+                    STATE.hand.detected=true; const lm=res.landmarks[0]; STATE.hand.x=(lm[9].x-0.5)*2; STATE.hand.y=(lm[9].y-0.5)*2;
+                    const size = Math.hypot(lm[9].x-lm[0].x, lm[9].y-lm[0].y);
+                    const tips = [8,12,16,20].map(i=>Math.hypot(lm[i].x-lm[0].x, lm[i].y-lm[0].y)).reduce((a,b)=>a+b)/4;
+                    const pinch = Math.hypot(lm[4].x-lm[8].x, lm[4].y-lm[8].y);
+                    if(tips/size < 1.5) { STATE.mode='TREE'; STATE.focusTarget=null; }
+                    else if(pinch/size < 0.35) { if(STATE.mode!=='FOCUS') { STATE.mode='FOCUS'; const photos = particleSystem.filter(p=>p.type==='PHOTO'); if(photos.length) STATE.focusTarget = photos[Math.floor(Math.random()*photos.length)].mesh; } }
+                    else if(tips/size > 1.7) { STATE.mode='SCATTER'; STATE.focusTarget=null; }
+                    debugInfo.innerText = `Mode: ${STATE.mode}`;
+                } else STATE.hand.detected=false;
+            }
+            requestAnimationFrame(predictWebcam);
+        }
+        let lastVideoTime = -1;
+        function setupEvents() {
+            window.addEventListener('resize', () => { camera.aspect = window.innerWidth/window.innerHeight; camera.updateProjectionMatrix(); renderer.setSize(window.innerWidth, window.innerHeight); composer.setSize(window.innerWidth, window.innerHeight); });
+            window.addEventListener('click', () => { const m = document.getElementById('bgMusic'); if(m.paused) m.play(); });
+        }
+        function animate() {
+            requestAnimationFrame(animate); const dt = clock.getDelta();
+            if(STATE.mode==='SCATTER' && STATE.hand.detected) { STATE.rot.y += (STATE.hand.x*Math.PI - STATE.rot.y)*3*dt; STATE.rot.x += (STATE.hand.y*Math.PI*0.3 - STATE.rot.x)*3*dt; }
+            else if(STATE.mode==='TREE') { STATE.rot.y += 0.3*dt; STATE.rot.x += (0 - STATE.rot.x)*2*dt; } else STATE.rot.y += 0.1*dt;
+            mainGroup.rotation.y = STATE.rot.y; mainGroup.rotation.x = STATE.rot.x;
+            particleSystem.forEach(p => {
+                let target = p.posTree; if(STATE.mode==='SCATTER') target = p.posScatter; else if(STATE.mode==='FOCUS') { if(p.mesh===STATE.focusTarget) { const inv = new THREE.Matrix4().copy(mainGroup.matrixWorld).invert(); target = new THREE.Vector3(0,2,35).applyMatrix4(inv); } else target = p.posScatter; }
+                const lerp = (STATE.mode==='FOCUS' && p.mesh===STATE.focusTarget) ? 5 : 2; p.mesh.position.lerp(target, lerp*dt);
+                if(STATE.mode==='SCATTER') { p.mesh.rotation.x += p.speed.x*dt; p.mesh.rotation.y += p.speed.y*dt; }
+                else if(STATE.mode==='TREE' && p.type==='PHOTO') { p.mesh.lookAt(0, p.mesh.position.y, 0); p.mesh.rotateY(Math.PI); }
+                else if(STATE.mode==='FOCUS' && p.mesh===STATE.focusTarget) p.mesh.lookAt(camera.position);
+                let s = p.baseScale; if(STATE.mode==='SCATTER' && p.type==='PHOTO') s = p.baseScale*2.5; else if(STATE.mode==='FOCUS') s = (p.mesh===STATE.focusTarget) ? 4.5 : p.baseScale*0.8;
+                p.mesh.scale.lerp(new THREE.Vector3(s,s,s), 4*dt);
+            });
+            composer.render();
+        }
+        init();
+    </script>
+</body>
+</html>
